@@ -4,10 +4,34 @@
 import { ImageResponse } from "next/og";
 import { NextRequest } from "next/server";
 import { blo } from "blo";
-import { Address } from "viem";
+import { Address, createPublicClient, fallback, http } from "viem";
+import { mainnet } from "viem/chains";
+import { normalize } from "viem/ens";
+import { getAlchemyHttpUrl } from "~~/utils/scaffold-eth/networks";
 
 export const config = {
   runtime: "edge",
+};
+
+const client = createPublicClient({
+  chain: mainnet,
+  // Fall back to the BuidlGuidl RPC in case the Alchemy key is not usable from the server
+  transport: fallback([http(getAlchemyHttpUrl(mainnet.id)), http("https://mainnet.rpc.buidlguidl.com")]),
+});
+
+// Image types that ImageResponse can render
+const SUPPORTED_AVATAR_TYPES = /^image\/(png|jpe?g|gif|svg\+xml)/;
+
+const getAvatarUrl = async (ensName: string) => {
+  const avatarUrl = `https://metadata.ens.domains/mainnet/avatar/${ensName}`;
+  try {
+    const response = await fetch(avatarUrl, { method: "HEAD" });
+    const contentType = response.headers.get("Content-Type") || "";
+    return response.ok && SUPPORTED_AVATAR_TYPES.test(contentType) ? avatarUrl : null;
+  } catch (error) {
+    console.error("Error fetching ENS avatar:", error);
+    return null;
+  }
 };
 
 const isAddress = (address: string) => {
@@ -25,12 +49,17 @@ export default async function handler(request: NextRequest) {
     return new Response("Invalid address or ENS", { status: 400 });
   }
 
-  const response = await fetch(`https://api.ensdata.net/${addyOrEns}`);
+  const resolvedAddress = isAddressValid
+    ? (addyOrEns as Address)
+    : await client.getEnsAddress({ name: normalize(addyOrEns) });
 
-  const data = await response.json();
-  const resolvedEnsName = data.ens;
-  const resolvedAddress = data.address;
-  const avatarUrl = data.avatar_small || blo(resolvedAddress as Address);
+  const resolvedEnsName = isAddressValid ? await client.getEnsName({ address: addyOrEns as Address }) : addyOrEns;
+  const ensAvatarUrl = resolvedEnsName && (await getAvatarUrl(resolvedEnsName));
+  const avatarUrl = ensAvatarUrl || (resolvedAddress && blo(resolvedAddress));
+
+  if (!avatarUrl) {
+    return new Response("ENS name not found", { status: 404 });
+  }
 
   const croppedAddresses = `${addyOrEns.slice(0, 6)}...${addyOrEns.slice(-4)}`;
   const displayName = resolvedEnsName || croppedAddresses || addyOrEns;
