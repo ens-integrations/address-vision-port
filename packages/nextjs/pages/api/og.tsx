@@ -4,7 +4,7 @@
 import { ImageResponse } from "next/og";
 import { NextRequest } from "next/server";
 import { blo } from "blo";
-import { Address, createPublicClient, fallback, http } from "viem";
+import { Address, BaseError, ContractFunctionRevertedError, createPublicClient, fallback, http } from "viem";
 import { mainnet } from "viem/chains";
 import { normalize } from "viem/ens";
 import { getAlchemyHttpUrl } from "~~/utils/scaffold-eth/networks";
@@ -22,20 +22,53 @@ const client = createPublicClient({
 // Image types that ImageResponse can render
 const SUPPORTED_AVATAR_TYPES = /^image\/(png|jpe?g|gif|svg\+xml)/;
 
-const getAvatarUrl = async (ensName: string) => {
+const getAvatarUrl = async (ensName: string): Promise<string | null> => {
   const avatarUrl = `https://metadata.ens.domains/mainnet/avatar/${ensName}`;
   try {
-    const response = await fetch(avatarUrl, { method: "HEAD" });
-    const contentType = response.headers.get("Content-Type") || "";
-    return response.ok && SUPPORTED_AVATAR_TYPES.test(contentType) ? avatarUrl : null;
+    const response = await fetch(avatarUrl, { method: "HEAD", signal: AbortSignal.timeout(5000) });
+    if (response.ok && SUPPORTED_AVATAR_TYPES.test(response.headers.get("Content-Type") || "")) return avatarUrl;
   } catch (error) {
     console.error("Error fetching ENS avatar:", error);
+  }
+
+  // The metadata service cannot load every avatar. ensdata.net has PNG copies, but some are of an old avatar,
+  // so only use its copy if it was made from the current avatar record.
+  try {
+    const avatarRecord = await client.getEnsText({ name: ensName, key: "avatar" });
+    if (!avatarRecord) return null;
+
+    const response = await fetch(`https://api.ensdata.net/${ensName}`, { signal: AbortSignal.timeout(5000) });
+    const ensData = await response.json();
+    return (ensData.avatar === avatarRecord && ensData.avatar_small) || null;
+  } catch (error) {
+    console.error("Error fetching ENS avatar copy:", error);
     return null;
   }
 };
 
+// Universal Resolver errors that mean there is no record
+const NO_RECORD_ERRORS = [
+  "ResolverError",
+  "ResolverNotContract",
+  "ResolverNotFound",
+  "ReverseAddressMismatch",
+  "UnsupportedResolverProfile",
+];
+
+// A ResolverError that wraps HttpError(uint16,string) or Error(string): the offchain gateway failed
+const GATEWAY_FAILURE = /^0x(01800152|08c379a0)/;
+
+// By default viem also returns null when an offchain gateway fails, and the name would look like it does not exist.
+// Use this with `strict` to get null only if there is no record.
+const nullIfNoRecord = (error: unknown) => {
+  const revert = error instanceof BaseError && error.walk(e => e instanceof ContractFunctionRevertedError);
+  const { errorName = "", args } = (revert instanceof ContractFunctionRevertedError && revert.data) || {};
+  if (NO_RECORD_ERRORS.includes(errorName) && !GATEWAY_FAILURE.test(String(args?.[0]))) return null;
+  throw error;
+};
+
 const isAddress = (address: string) => {
-  return /^(0x)?[0-9a-f]{40}$/i.test(address);
+  return /^0x[0-9a-fA-F]{40}$/.test(address);
 };
 
 export default async function handler(request: NextRequest) {
@@ -49,16 +82,31 @@ export default async function handler(request: NextRequest) {
     return new Response("Invalid address or ENS", { status: 400 });
   }
 
-  const resolvedAddress = isAddressValid
-    ? (addyOrEns as Address)
-    : await client.getEnsAddress({ name: normalize(addyOrEns) });
+  let resolvedEnsName: string | null;
+  let addressLookup: Promise<Address | null>;
 
-  const resolvedEnsName = isAddressValid ? await client.getEnsName({ address: addyOrEns as Address }) : addyOrEns;
-  const ensAvatarUrl = resolvedEnsName && (await getAvatarUrl(resolvedEnsName));
-  const avatarUrl = ensAvatarUrl || (resolvedAddress && blo(resolvedAddress));
+  if (isAddressValid) {
+    const address = addyOrEns as Address;
+    addressLookup = Promise.resolve(address);
+    resolvedEnsName = await client.getEnsName({ address, strict: true }).catch(nullIfNoRecord);
+  } else {
+    try {
+      resolvedEnsName = normalize(addyOrEns);
+    } catch {
+      return new Response("Invalid address or ENS", { status: 400 });
+    }
+    addressLookup = client.getEnsAddress({ name: resolvedEnsName, strict: true }).catch(nullIfNoRecord);
+    // The address is only needed for the blockie, so a failed lookup only matters if there is no avatar
+    addressLookup.catch(() => undefined);
+  }
 
+  let avatarUrl = resolvedEnsName && (await getAvatarUrl(resolvedEnsName));
   if (!avatarUrl) {
-    return new Response("ENS name not found", { status: 404 });
+    const resolvedAddress = await addressLookup;
+    if (!resolvedAddress) {
+      return new Response("ENS name not found", { status: 404 });
+    }
+    avatarUrl = blo(resolvedAddress);
   }
 
   const croppedAddresses = `${addyOrEns.slice(0, 6)}...${addyOrEns.slice(-4)}`;
