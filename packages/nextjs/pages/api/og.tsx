@@ -15,8 +15,11 @@ export const config = {
 
 const client = createPublicClient({
   chain: mainnet,
-  // Fall back to the BuidlGuidl RPC in case the Alchemy key is not usable from the server
-  transport: fallback([http(getAlchemyHttpUrl(mainnet.id)), http("https://mainnet.rpc.buidlguidl.com")]),
+  // Fall back to the BuidlGuidl RPC in case the Alchemy key is not usable from the server.
+  // Do not retry: viem waits as long as Retry-After says, which can be many minutes if the RPC is rate limited.
+  transport: fallback([http(getAlchemyHttpUrl(mainnet.id)), http("https://mainnet.rpc.buidlguidl.com")], {
+    retryCount: 0,
+  }),
 });
 
 // Image types that ImageResponse can render
@@ -31,8 +34,8 @@ const getAvatarUrl = async (ensName: string): Promise<string | null> => {
     console.error("Error fetching ENS avatar:", error);
   }
 
-  // The metadata service cannot load every avatar. ensdata.net has PNG copies, but some are of an old avatar,
-  // so only use its copy if it was made from the current avatar record.
+  // The metadata service cannot load every avatar. ensdata.net has PNG copies (or a placeholder if it cannot load
+  // the avatar either), but some are of an old avatar, so only use its copy if it is for the current avatar record.
   try {
     const avatarRecord = await client.getEnsText({ name: ensName, key: "avatar" });
     if (!avatarRecord) return null;
